@@ -9,6 +9,7 @@
 ```
 .claude/skills/or-review/SKILL.md   # 스킬 — 질문(범위·모델·깊이) → 사전 점검 → 실행 → 검증 → 보고
 scripts/or_review.py                # 실행 스크립트 — 표준 라이브러리만 사용(Python 3.9+)
+.env.example                        # 키 설정 예시 — .env 로 복사해 쓴다
 examples/                           # 프로젝트별 설정 예시(project.md · exclude.txt)
 ```
 
@@ -21,7 +22,8 @@ mkdir -p .claude/skills scripts
 cp -r /tmp/or-review/.claude/skills/or-review .claude/skills/
 cp /tmp/or-review/scripts/or_review.py scripts/
 printf '.env\ncache/\n' >> .gitignore                # 키와 리뷰 결과가 커밋되지 않게 먼저
-echo 'OPENROUTER_API_KEY=sk-or-...' >> .env
+[ -e .env ] && cat /tmp/or-review/.env.example >> .env || cp /tmp/or-review/.env.example .env
+# 그다음 .env 를 편집기로 열어 OPENROUTER_API_KEY= 뒤에 키를 넣는다
 ```
 
 프로젝트 저장소에 올리지 않으려면 `.git/info/exclude` 에 두 경로를 넣는다:
