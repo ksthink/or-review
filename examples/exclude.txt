@@ -1,0 +1,6 @@
+# 예시. .claude/skills/or-review/exclude.txt 로 복사해 고친다.
+# 보내지 않을 파일(git glob, 한 줄에 하나). "/" 가 없으면 모든 폴더에 적용된다.
+*.min.js
+*.snap
+dist/**
+tests/fixtures/**
