@@ -1,70 +1,171 @@
+한국어 | [English](README.en.md)
+
 # or-review
 
-어느 프로젝트에서나 OpenRouter 모델로 코드를 교차 리뷰하는 Claude Code 스킬과 그 실행 스크립트.
-보내기 전에 모델 정보(단가·컨텍스트·출력 상한·지원 파라미터)로 예산을 설계하고,
-받은 지적은 그대로 전하지 않고 실제 코드와 대조해 맞음/틀림/미확인으로 가려 보고한다.
+[![Claude Code Skill](https://img.shields.io/badge/Claude_Code-Skill-d97757)](https://code.claude.com/docs/en/skills)
+[![OpenRouter](https://img.shields.io/badge/OpenRouter-API-6467f2)](https://openrouter.ai)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-3776ab?logo=python&logoColor=white)](https://www.python.org)
+![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/ksthink/or-review?style=flat&color=dfb317)](https://github.com/ksthink/or-review)
+[![Last commit](https://img.shields.io/github/last-commit/ksthink/or-review)](https://github.com/ksthink/or-review/commits/main)
 
-## 구성
+> **코드가 외부로 전송됩니다.** 리뷰할 코드는 OpenRouter를 거쳐 모델 제공자에게 전달됩니다. 비공개 코드라면 [안전장치](#안전장치)를 먼저 읽어 주세요.
 
-```
-.claude/skills/or-review/SKILL.md   # 스킬 — 질문(범위·모델·깊이) → 사전 점검 → 실행 → 검증 → 보고
-scripts/or_review.py                # 실행 스크립트 — 표준 라이브러리만 사용(Python 3.9+)
-.env.example                        # 키 설정 예시 — .env 로 복사해 쓴다
-examples/                           # 프로젝트별 설정 예시(project.md · exclude.txt)
-```
+> **비용이 듭니다.** 리뷰마다 OpenRouter 크레딧을 쓰고, 검증에는 Claude 토큰을 씁니다. OpenRouter 예상 비용은 보내기 전에 알려 주고 확인을 받습니다.
 
-## 설치 (프로젝트에)
+**Claude가 쓴 코드를 다른 모델에게 리뷰받고, 그 지적이 맞는지까지 확인하는 Claude Code 스킬.**
+
+*리뷰를 그대로 믿지 마세요. 검증된 지적만 받으세요.*
+
+[빠른 시작](#빠른-시작) • [작동 방식](#작동-방식) • [명령어](#명령어) • [프로젝트에 맞추기](#프로젝트에-맞추기) • [안전장치](#안전장치)
+
+---
+
+## 빠른 시작
+
+**필요한 것**
+
+- [Claude Code](https://code.claude.com/docs)
+- [OpenRouter API 키](https://openrouter.ai/keys)와 크레딧
+- Python 3.9 이상, Git (추가 패키지 설치 없음)
+
+**1단계: 설치** — 리뷰할 프로젝트의 루트에서 실행합니다.
 
 ```bash
-cd <프로젝트 루트>
 git clone https://github.com/ksthink/or-review /tmp/or-review
 mkdir -p .claude/skills scripts
 cp -r /tmp/or-review/.claude/skills/or-review .claude/skills/
 cp /tmp/or-review/scripts/or_review.py scripts/
-printf '.env\ncache/\n' >> .gitignore                # 키와 리뷰 결과가 커밋되지 않게 먼저
-[ -e .env ] && cat /tmp/or-review/.env.example >> .env || cp /tmp/or-review/.env.example .env
-# 그다음 .env 를 편집기로 열어 OPENROUTER_API_KEY= 뒤에 키를 넣는다
+printf '\n.env\ncache/\n' >> .gitignore      # 키와 리뷰 결과가 커밋되지 않게
+{ echo; cat /tmp/or-review/.env.example; } >> .env
 ```
 
-프로젝트 저장소에 올리지 않으려면 `.git/info/exclude` 에 두 경로를 넣는다:
+**2단계: 키 입력** — `.env`를 편집기로 열어 `OPENROUTER_API_KEY=` 뒤에 키를 넣습니다.
+
+**3단계: 실행** — Claude Code에서 입력합니다.
+
+```
+/or-review
+```
+
+"오픈라우터 리뷰해줘"라고 말해도 됩니다.
+
+---
+
+## 왜 or-review인가
+
+- **다른 시각** — 코드를 쓴 모델과 다른 계열의 모델이 봅니다. 모델은 매번 고를 수 있습니다.
+- **검증된 결과** — 지적을 실제 코드와 대조해 **맞음 / 틀림 / 미확인**으로 나눕니다.
+- **놀랄 일 없는 비용** — 예상 비용과 최대 비용을 먼저 보여 주고, 확인을 받아야 보냅니다.
+- **멈추지 않는 작업** — 전송과 검증은 백그라운드 서브에이전트가 맡습니다. 그동안 코드를 고쳐도 보낸 시점의 코드로 검증합니다.
+- **끊겨도 남는 결과** — 응답을 실시간으로 저장해, 중간에 끊겨도 받은 데까지 남습니다.
+
+### 실제 결과 예시
+
+이 저장소의 `scripts/or_review.py`를 이 스킬로 리뷰한 기록입니다(2026-12-30, DeepSeek V4.1 Flash, `high`).
+
+| 예상 비용 | 실제 비용 | 응답 시간 | 지적 | 검증 결과 |
+|---|---|---|---|---|
+| $0.03~0.08 | $0.0097 | 122초 | 8건 | 맞음 7 · 틀림 1 |
+
+리뷰 모델이 "중간"으로 매긴 3건은 검증에서 모두 "낮음"으로 조정됐습니다. 한 번의 결과이며 모델과 코드에 따라 달라집니다.
+
+---
+
+## 작동 방식
+
+```mermaid
+flowchart LR
+    A[범위 · 모델 · 깊이<br/>질문] --> B[비용 추산]
+    B --> C{확인}
+    C -- 진행 --> D[OpenRouter 전송]
+    C -- 조건 변경 --> B
+    subgraph 백그라운드 서브에이전트
+        D --> E[실시간 수신]
+        E --> F[코드와 대조]
+    end
+    F --> G[맞음 · 틀림 · 미확인<br/>보고]
+```
+
+지적을 자동으로 고치지는 않습니다. 보고를 본 뒤 무엇을 고칠지 직접 정합니다.
+
+---
+
+## 명령어
+
+스킬 없이 스크립트만 쓸 수도 있습니다. 이때는 **확인 질문 없이 바로 전송**하고 검증도 하지 않으니, 먼저 `--dry-run`으로 비용을 보세요.
+
+| 명령 | 하는 일 |
+|---|---|
+| `python3 scripts/or_review.py --dry-run` | 비용과 경고만 확인 (전송 안 함) |
+| `python3 scripts/or_review.py` | 작업 중인 변경 리뷰 (새 파일 포함) |
+| `… --staged` | 스테이징한 변경만 |
+| `… --commit HEAD` / `--range A..B` | 커밋 하나 / 커밋 범위 |
+| `… --full src api` | 경로 아래 코드 전체 (git이 추적하는 파일) |
+| `… --model <id> --effort medium` | 모델과 추론 깊이 지정 |
+| `… --status` | 진행 상황 확인 |
+| `… --changed` | 보낸 뒤 바뀐 파일 확인 |
+
+기본 모델은 `google/gemini-4-neon`입니다. `.env`의 `OPENROUTER_MODEL`로 바꿀 수 있습니다.
+
+<details>
+<summary><b>결과 파일과 종료 코드</b></summary>
+
+결과는 `cache/or_review/<이름>/`에 쌓입니다.
+
+| 파일 | 내용 |
+|---|---|
+| `report.md` | 검증을 마친 보고서 (스킬로 실행했을 때) |
+| `review.md` | 리뷰 모델의 원문 |
+| `review.partial.md` | 받는 중인 답 (`tail -f`로 볼 수 있음) |
+| `sent.txt` | 보낸 코드 |
+| `status.json` | 진행 상황 |
+
+종료 코드는 `0` 정상, `1` 요청 안 함 또는 오류, `2` 응답이 비었거나 잘리거나 끊김입니다.
+
+</details>
+
+---
+
+## 프로젝트에 맞추기
+
+`.claude/skills/or-review/`에 파일을 두면 됩니다. 둘 다 선택입니다.
+
+| 파일 | 용도 |
+|---|---|
+| `project.md` | 프로젝트 설명과 지켜야 할 규칙. 규칙 위반도 지적합니다. **리뷰 모델에 그대로 전송됩니다.** |
+| `exclude.txt` | 추가로 보내지 않을 파일 (git glob, 한 줄에 하나) |
+
+예시를 복사해 고쳐 쓰세요.
+
+```bash
+cp /tmp/or-review/examples/{project.md,exclude.txt} .claude/skills/or-review/
+```
+
+<details>
+<summary><b>스킬을 저장소에 올리고 싶지 않다면</b></summary>
+
+`.git/info/exclude`에 두 줄을 추가합니다.
 
 ```
 scripts/or_review.py
 .claude/skills/or-review/
 ```
 
-## 사용
+</details>
 
-Claude Code 에서 `/or-review` 또는 "오픈라우터 리뷰해줘". 직접 실행:
+---
 
-```bash
-python3 scripts/or_review.py --dry-run                 # 예상·최대 비용과 경고만(요청 안 함)
-python3 scripts/or_review.py                           # 작업 중 변경(HEAD 대비 + 새 파일)
-python3 scripts/or_review.py --commit HEAD             # 커밋 하나 (--staged / --range A..B)
-python3 scripts/or_review.py --full src api            # 경로 아래 코드 전체
-python3 scripts/or_review.py --model <id> --effort medium --max-tokens 96000
-```
+## 안전장치
 
-- 스킬로 실행하면 범위·모델·깊이를 물은 뒤 **예상 비용을 먼저 알려 주고**, 확인을 받아야 보낸다.
-- 보낸 뒤에는 **백그라운드 서브에이전트**가 응답 대기와 검증을 맡는다. 그동안 메인 대화에서 다른 작업을 해도 된다.
-- 진행 상황: `python3 scripts/or_review.py --status`(단계·경과·지적 수), `tail -f cache/or_review/<이름>/review.partial.md`(받는 중인 답).
-- 리뷰 중에 코드를 고쳐도 보낸 시점의 코드를 기준으로 검증한다. `--changed` 로 그사이 바뀐 파일을 본다.
-- 기본 모델 `google/gemini-4-neon` — `.env` 의 `OPENROUTER_MODEL` 또는 `--model` 로 변경.
-- 안전장치: `.env*` 값(8자 이상)이나 API 키 형태의 문자열이 보낼 내용에 섞이면 요청하지 않는다. 비밀 파일(`.env`·`*.pem` 등)·데이터·이미지·잠금 파일은 제외.
-  형태로 찾는 것이라 모든 비밀을 잡지는 못한다.
-- 코드는 OpenRouter 를 거쳐 모델 제공자에게 전송된다. `--no-data-collection` 을 붙이면 입력을 수집하지 않는 제공자로만 보낸다.
-- 종료 코드: `0` 정상 / `1` 요청 안 함·오류 / `2` 응답이 비었거나 중간에 잘리거나 끊김.
-- 결과는 `cache/or_review/<이름>/`(원문 `review.md` · 검증 보고 `report.md`). 최근 원문은 `cache/or_review_last.md` 에도.
+- **비밀 값 검사** — `.env*`의 값(8자 이상)이나 API 키 형태의 문자열이 섞이면 전송하지 않습니다. 형태로 찾는 방식이라 **모든 비밀을 잡지는 못합니다.**
+- **자동 제외** — `.env`, `*.pem`, `*.key` 같은 비밀 파일과 이미지, 데이터, 잠금 파일은 보내지 않습니다.
+- **데이터 수집 거부** — `--no-data-collection`을 붙이면 입력을 수집하지 않는 제공자로만 보냅니다. 맞는 제공자가 없으면 요청이 실패합니다.
+- **취소와 과금** — Google 등 일부 제공자는 도중에 취소해도 전액 과금됩니다.
 
-## 프로젝트에 맞추기
+---
 
-스크립트를 고치지 않고 `.claude/skills/or-review/` 에 파일을 둔다(둘 다 선택).
+## 라이선스
 
-- `project.md` — 프로젝트 설명과 지켜야 할 규칙. 리뷰 모델에 그대로 전송되므로 비밀은 쓰지 않는다.
-- `exclude.txt` — 추가로 보내지 않을 파일(git glob, 한 줄에 하나).
-
-`examples/` 의 예시를 복사해 고쳐 쓴다:
-
-```bash
-cp /tmp/or-review/examples/{project.md,exclude.txt} .claude/skills/or-review/
-```
+[MIT](LICENSE)
