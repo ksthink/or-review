@@ -1,0 +1,15 @@
+# 비밀 값
+.env
+.env.*
+!.env.example
+
+# 리뷰 결과
+cache/
+
+# 로컬 도구 상태
+.omc/
+
+# Python·macOS
+__pycache__/
+*.pyc
+.DS_Store
