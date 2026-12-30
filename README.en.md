@@ -32,16 +32,13 @@
 - An [OpenRouter API key](https://openrouter.ai/keys) with credits
 - Python 3.9 or later and Git (no packages to install)
 
-**Step 1: Install.** Run this from the root of the project you want reviewed.
+**Step 1: Install.** Run one line inside the project you want reviewed.
 
 ```bash
-git clone https://github.com/ksthink/or-review /tmp/or-review
-mkdir -p .claude/skills scripts
-cp -r /tmp/or-review/.claude/skills/or-review .claude/skills/
-cp /tmp/or-review/scripts/or_review.py scripts/
-printf '\n.env\ncache/\n' >> .gitignore      # keep the key and results out of git
-{ echo; cat /tmp/or-review/.env.example; } >> .env
+curl -fsSL https://raw.githubusercontent.com/ksthink/or-review/main/install.sh | bash
 ```
+
+Run it again to update. Existing `.env` values and project settings are left alone. You can read [install.sh](install.sh) before running it.
 
 **Step 2: Add your key.** Open `.env` in an editor and put the key after `OPENROUTER_API_KEY=`.
 
@@ -76,16 +73,18 @@ The three findings the model rated "medium" were all lowered to "low" during ver
 ## How It Works
 
 ```mermaid
-flowchart LR
-    A[Choose scope,<br/>model, depth] --> B[Estimate cost]
-    B --> C{Confirm}
-    C -- go --> D[Send to OpenRouter]
-    C -- change --> B
-    subgraph Background subagent
-        D --> E[Stream response]
-        E --> F[Check against code]
+flowchart TB
+    subgraph S1["1. Main conversation"]
+        direction LR
+        A["Choose scope,<br/>model, depth"] --> B["Estimate cost"] --> C{"Confirm"}
+        C -- change --> B
     end
-    F --> G[Report: correct,<br/>wrong, unconfirmed]
+    subgraph S2["2. Background subagent"]
+        direction LR
+        D["Send to<br/>OpenRouter"] --> E["Stream response"] --> F["Check against<br/>code"]
+    end
+    S1 -- go --> S2
+    S2 --> G["3. Report<br/>correct, wrong,<br/>unconfirmed"]
 ```
 
 It never fixes code on its own. You read the report and decide what to change.
@@ -122,7 +121,7 @@ Results are kept in `cache/or_review/<name>/`.
 | `sent.txt` | The code that was sent |
 | `status.json` | Progress |
 
-Exit codes: `0` success, `1` not sent or failed, `2` empty, cut off or interrupted response.
+Exit codes: `0` success, `1` not sent or failed, `2` sent, but the response was missing, empty or cut off (you may have been billed).
 
 </details>
 
@@ -130,27 +129,29 @@ Exit codes: `0` success, `1` not sent or failed, `2` empty, cut off or interrupt
 
 ## Customize
 
-Put these files in `.claude/skills/or-review/`. Both are optional.
+Put these files in `.claude/skills/or-review/`. All are optional.
 
 | File | Purpose |
 |---|---|
 | `project.md` | Project description and rules, so rule violations are reported too. **Sent to the review model as is.** |
 | `exclude.txt` | More files to leave out (git globs, one per line) |
+| `allow-env.txt` | Names of `.env` variables that are not secret and may appear in code (one per line) |
 
 Copy the examples and edit them:
 
 ```bash
-cp /tmp/or-review/examples/{project.md,exclude.txt} .claude/skills/or-review/
+cd .claude/skills/or-review
+curl -fsSLO https://raw.githubusercontent.com/ksthink/or-review/main/examples/project.md
+curl -fsSLO https://raw.githubusercontent.com/ksthink/or-review/main/examples/exclude.txt
 ```
 
 <details>
 <summary><b>Keeping the skill out of your repository</b></summary>
 
-Add two lines to `.git/info/exclude`:
+Install with this command. It registers the files in `.git/info/exclude` instead of `.gitignore`, so nothing shows up in the repository.
 
-```
-scripts/or_review.py
-.claude/skills/or-review/
+```bash
+curl -fsSL https://raw.githubusercontent.com/ksthink/or-review/main/install.sh | bash -s -- --hidden
 ```
 
 </details>
@@ -159,8 +160,8 @@ scripts/or_review.py
 
 ## Safety
 
-- **Secret check.** Nothing is sent if the content contains a value from `.env*` (8 or more characters) or something shaped like an API key. It works by pattern, so it **cannot catch every secret**.
-- **Automatic exclusions.** Secret files such as `.env`, `*.pem` and `*.key`, plus images, data and lock files, are never sent.
+- **Secret check.** Nothing is sent if the content contains a value from any `.env*` file in the repository (8 or more characters) or something shaped like an API key. It works by pattern, so it **cannot catch every secret**.
+- **Automatic exclusions.** Secret files such as `.env`, `*.pem` and `*.key`, plus images, data and lock files, are never sent. `--full` does not follow symbolic links.
 - **No data collection.** `--no-data-collection` uses only providers that do not collect inputs. The request fails if none is available.
 - **Cancelling.** Some providers, including Google, bill the full response even if you cancel midway.
 

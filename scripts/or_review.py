@@ -19,10 +19,11 @@ git diff 를 OpenRouter 모델에 보내 한국어 리뷰를 받는다. 표준 �
 프로젝트별 설정(선택, .claude/skills/or-review/):
   project.md    프로젝트 설명·규칙 — 리뷰 모델에 함께 보낸다
   exclude.txt   추가로 보내지 않을 파일(git glob, 한 줄에 하나)
+  allow-env.txt 비밀이 아니라서 코드에 있어도 되는 .env 변수 이름(한 줄에 하나)
 
 안전장치: .env* 의 값(8자 이상)이나 API 키 형태의 문자열이 보낼 내용에 있으면 요청하지 않고 멈춘다.
 비밀 파일(.env·*.pem·*.key 등)과 데이터·이미지·잠금 파일은 보내지 않는다.
-종료 코드: 0 정상 / 1 요청 안 함·오류 / 2 응답이 비었거나 중간에 잘리거나 끊김.
+종료 코드: 0 정상 / 1 요청 안 함·오류 / 2 보냈지만 응답이 없거나 비었거나 중간에 잘림(과금됐을 수 있음).
 응답은 스트리밍으로 받는다. 실행마다 cache/or_review/<이름>/ 에 남긴다(cache/ 는 gitignore):
   status.json 진행 상황 · review.partial.md 받는 중인 답(tail -f 가능) · review.md 최종 · sent.txt 보낸 코드
   python3 scripts/or_review.py --status        # 지금 어디까지 됐는지
@@ -34,6 +35,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -56,7 +58,8 @@ ANSWER_TYPICAL = {"full": 8000, "diff": 3000}    # 답(지적 목록) 자체의 
 OUTPUT_LOW = {"full": 0.4, "diff": 0.15}         # 많이 쓸 때 대비 적게 쓸 때의 비율(diff 는 실측 없음 — 폭을 넓게)
 # 실측된 모델별 추론 사용량 — 출력 상한을 정할 때 근거(새 실측이 생기면 추가)
 OBSERVED = {
-    "deepseek/deepseek-v4.1-flash-1214": "medium·--full 11.5만 입력에서 추론이 32k 를 다 써 빈 응답, 96k 로 44k 사용(2026-12-30)",
+    "deepseek/deepseek-v4.1-flash-1214": "medium·--full 11.5만 입력에서 추론이 32k 를 다 써 빈 응답, 96k 로 44k 사용. high·--full 1.3만 입력은 출력 28.3k(추론 27.1k)(2026-12-30)",
+    "openai/gpt-6.2-astra": "high·--full 1.3만 입력에서 출력 9.8k(추론 6.9k)·$0.52(2026-12-30)",
     "google/gemini-4-neon": "high·--full 7.9만 입력에서 출력 30.9k(추론+답) — 32k 상한에 거의 닿음(2026-12-30)",
 }
 CODE_EXT = (".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".swift", ".kt", ".java", ".go",
@@ -66,6 +69,7 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 SKILL_DIR = os.path.join(ROOT, ".claude", "skills", "or-review")
 PROJECT_FILE = os.path.join(SKILL_DIR, "project.md")    # 선택: 프로젝트 설명·규칙(리뷰 모델에 함께 보냄)
 EXCLUDE_FILE = os.path.join(SKILL_DIR, "exclude.txt")   # 선택: 추가로 보내지 않을 파일
+ALLOW_ENV_FILE = os.path.join(SKILL_DIR, "allow-env.txt")   # 선택: 비밀이 아닌 .env 변수 이름(한 줄에 하나)
 OUT = os.path.join(ROOT, "cache", "or_review_last.md")
 RUNS = os.path.join(ROOT, "cache", "or_review")         # 실행마다 폴더 하나(진행 상황·원문·보낸 내용)
 IDLE_TIMEOUT = 180                       # 이 시간 동안 아무것도 안 오면 끊긴 것으로 본다(초)
@@ -91,6 +95,7 @@ SECRET_PATTERNS = {
     "Supabase 비밀 키": r"\bsb_secret_[A-Za-z0-9_-]{20,}",
 }
 NOT_SECRET = {"OPENROUTER_MODEL"}        # .env 에 있어도 비밀이 아닌 설정
+PLAIN_VALUES = {"development", "production", "localhost", "disabled", "127.0.0.1"}   # 흔한 설정값
 
 SYSTEM = """너는 시니어 코드 리뷰어다. 한국어로 답한다.
 
@@ -115,6 +120,23 @@ def git(*args):
     return r.stdout
 
 
+def env_value(v):
+    """KEY= 뒤의 값에서 따옴표와 뒤쪽 주석을 뺀다."""
+    v = v.strip()
+    m = re.match(r"""(["'])(.*?)(?<!\\)\1\s*(?:#.*)?$""", v)
+    return m[2] if m else re.split(r"\s+#", v)[0].strip().strip("\"'")
+
+
+def env_files():
+    """저장소 안의 모든 .env* (하위 폴더 포함, 예시 파일 제외)."""
+    out = []
+    for d, dirs, names in os.walk(ROOT):
+        dirs[:] = [x for x in dirs if x not in (".git", "node_modules", ".venv", "venv")]
+        out += [os.path.relpath(os.path.join(d, n), ROOT) for n in names
+                if n == ".env" or (n.startswith(".env.") and not n.endswith((".example", ".sample", ".template")))]
+    return sorted(out)
+
+
 def load_env(name=".env"):
     env = {}
     p = os.path.join(ROOT, name)
@@ -127,17 +149,17 @@ def load_env(name=".env"):
             k = k.strip()
             if k.startswith("export "):
                 k = k[7:].strip()
-            env[k] = v.strip().strip('"').strip("'")
+            env[k] = env_value(v)
     return env
 
 
 def find_secrets(text, key):
     """보낼 내용에 섞인 비밀의 이름 목록(값은 출력하지 않는다)."""
     found = {"OPENROUTER_API_KEY"} if key and key in text else set()
-    for name in sorted(os.listdir(ROOT)):
-        if name == ".env" or (name.startswith(".env.") and not name.endswith((".example", ".sample", ".template"))):
-            found |= {f"{name} 의 {k}" for k, v in load_env(name).items()
-                      if k not in NOT_SECRET and len(v) >= 8 and v in text}
+    allowed = NOT_SECRET | {l.strip() for l in read_optional(ALLOW_ENV_FILE).splitlines() if l.strip()}
+    for name in env_files():
+        found |= {f"{name} 의 {k}" for k, v in load_env(name).items()
+                  if k not in allowed and len(v) >= 8 and v.lower() not in PLAIN_VALUES and v in text}
     for label, pat in SECRET_PATTERNS.items():
         m = re.search(pat, text)
         if m:
@@ -186,25 +208,64 @@ def model_info(model):
     except (OSError, http.client.HTTPException, KeyError, ValueError) as e:
         sys.exit(f"⛔ 모델 목록 조회 실패({e}) — 사전 점검 없이 보내지 않습니다.")
     for m in data:
-        if m["id"] == model:
+        if m.get("id") == model:
             return m
-    near = [m["id"] for m in data if model.split("/")[0] in m["id"]][:8]
+    near = [m["id"] for m in data if model.split("/")[0] in m.get("id", "")][:8]
     sys.exit(f"⛔ 모델 '{model}' 이 OpenRouter 목록에 없습니다. 비슷한 것: {', '.join(near) or '없음'}")
 
 
-def pathspec(a):
+def exclude_globs():
     extra = [l.strip() for l in read_optional(EXCLUDE_FILE).splitlines() if l.strip() and not l.strip().startswith("#")]
-    return ["--", *(a.paths or ["."]),
-            *[f":(exclude,glob){g}" if "/" in g else f":(exclude,glob)**/{g}" for g in EXCLUDE + extra]]
+    return [g if "/" in g else f"**/{g}" for g in EXCLUDE + extra]
+
+
+def prices(info, prompt_tokens):
+    """(입력, 출력, 입력 최대, 출력 최대) 토큰당 단가. 최대는 캐시 쓰기·긴 입력·시간대별 단가까지 본 값."""
+    p = info.get("pricing") or {}
+    try:
+        base = float(p["prompt"]), float(p["completion"])
+        tiers = [p] + [o for o in p.get("overrides") or [] if prompt_tokens >= (o.get("min_prompt_tokens") or 0)]
+        hi_in = max(float(t.get(k) or 0) for t in tiers for k in ("prompt", "input_cache_write"))
+        hi_out = max(float(t.get(k) or 0) for t in tiers for k in ("completion", "internal_reasoning"))
+    except (KeyError, TypeError, ValueError):
+        base = (-1, -1)
+    if min(base) < 0:
+        sys.exit(f"⛔ {info.get('id')} 은 단가가 정해져 있지 않아 비용을 미리 계산할 수 없습니다"
+                 "(자동 선택 모델 등). 다른 모델을 고르세요 — 요청하지 않았습니다.")
+    return (*base, hi_in, hi_out)
+
+
+def pathspec(a):
+    # 경로가 하나뿐이면 git ls-files 가 그 앞부분을 제외 패턴에서도 잘라 제외가 어긋난다
+    # → 존재하지 않는 경로를 하나 더 줘서 공통 앞부분이 없게 한다
+    return ["--", *(a.paths or ["."]), ":(top,literal).or-review-no-such-path",
+            *[f":(exclude,glob){g}" for g in exclude_globs()]]
+
+
+def excluded_files():
+    """제외 패턴에 걸리는 파일 — 위 제외가 어긋나도 새지 않게 한 번 더 거르는 데 쓴다."""
+    return set(git("ls-files", "-z", "-c", "-o", "--exclude-standard", "--",
+                   *[f":(glob){g}" for g in exclude_globs()]).split("\0"))
 
 
 def collect_full(a):
     """추적 중인 코드 파일 전체를 줄번호와 함께 이어 붙인다(작업 트리 내용 기준)."""
-    files = [f for f in git("ls-files", *pathspec(a)).splitlines() if f.endswith(CODE_EXT)]
+    banned = excluded_files()
+    files = [f for f in git("ls-files", *pathspec(a)).splitlines() if f.endswith(CODE_EXT) and f not in banned]
+    new = [f for f in git("ls-files", "-o", "--exclude-standard", *pathspec(a)).splitlines() if f.endswith(CODE_EXT)]
+    if new:
+        print(f"   ⚠️ git 에 추가하지 않은 새 파일 {len(new)}개는 빠짐(git add 하면 포함): "
+              f"{', '.join(new[:5])}{' …' if len(new) > 5 else ''}", file=sys.stderr)
     parts, sent = [], []
     for f in files:
+        path = os.path.join(ROOT, f)
+        # 링크를 따라가면 저장소 밖 파일이 나갈 수 있다(중간 폴더가 링크인 경우 포함)
+        if os.path.realpath(path) != os.path.join(os.path.realpath(ROOT), *f.split("/")):
+            print(f"   ⚠️ 건너뜀: {f} (심볼릭 링크)", file=sys.stderr)
+            continue
         try:
-            text = open(os.path.join(ROOT, f), encoding="utf-8").read()
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
         except (UnicodeDecodeError, OSError) as e:
             print(f"   ⚠️ 건너뜀: {f} ({type(e).__name__})", file=sys.stderr)
             continue
@@ -312,9 +373,10 @@ class Run:
         if time.time() - self.saved >= 3:
             self.save()
 
-    def fail(self, msg):
-        self.stage("실패", message=msg, exit=1)
-        sys.exit(msg)
+    def fail(self, msg, code=1):
+        self.stage("실패", message=msg, exit=code)
+        print(msg, file=sys.stderr)
+        sys.exit(code)
 
 
 def describe(d):
@@ -427,7 +489,12 @@ def receive(req, run):
         hint = {401: "키가 틀렸거나 폐기됨", 402: "크레딧 부족", 403: "권한/가드레일 차단",
                 429: "요청 한도 초과 — 잠시 후 재시도", 502: "모델 제공자 오류", 503: "가용 제공자 없음"}
         run.fail(f"⛔ HTTP {e.code} {hint.get(e.code, '')}\n{e.read().decode(errors='replace')[:800]}")
-    except (OSError, http.client.HTTPException, ValueError) as e:   # 연결 실패·시간 초과·끊긴 응답
+    except urllib.error.URLError as e:       # 연결 자체가 안 됨 — 요청이 나가지 않았다
+        if not isinstance(e.reason, (socket.gaierror, ConnectionRefusedError)):
+            finish, error = "error", {"message": f"연결 실패({e.reason})"}
+        else:
+            run.fail(f"⛔ OpenRouter 에 연결하지 못함: {e.reason} — 요청하지 않았습니다.")
+    except (OSError, http.client.HTTPException, ValueError) as e:   # 시간 초과·끊긴 응답
         finish, error = "error", {"message": f"연결이 끊김({type(e).__name__}: {e})"}
     except KeyboardInterrupt:
         finish, error = "error", {"message": "사용자가 중단함"}
@@ -495,6 +562,9 @@ def main():
         files = sorted(set(re.findall(r"^diff --git a/.+ b/(.+?)\t?$", diff, re.M)))
         if not files:
             sys.exit("리뷰할 변경이 없습니다(제외 파일뿐이거나 빈 커밋).")
+        banned = excluded_files() & set(files)
+        if banned:
+            sys.exit(f"⛔ 제외해야 할 파일이 섞였습니다({', '.join(sorted(banned)[:5])}) — 요청하지 않았습니다.")
         diff = number_diff(diff)
     project = read_optional(PROJECT_FILE)
     system = SYSTEM + (f"\n프로젝트 설명과 지켜야 할 규칙(어기면 지적):\n{project}\n" if project else "")
@@ -529,8 +599,8 @@ def main():
     top = info.get("top_provider") or {}
     max_out = top.get("max_completion_tokens") or 0
     params = set(info.get("supported_parameters") or [])
-    price_in = float(info["pricing"]["prompt"]); price_out = float(info["pricing"]["completion"])
     est_lo, est_hi = int(len(system + diff) / CHARS_PER_TOKEN[1]), int(len(system + diff) / CHARS_PER_TOKEN[0])
+    price_in, price_out, max_in, max_price_out = prices(info, est_hi)
     max_tokens = a.max_tokens or DEFAULT_MAX_TOKENS[mode]
     if max_out and max_tokens > max_out:
         print(f"   ⚠️ 출력 상한 {max_tokens:,} → 모델 최대 {max_out:,} 로 줄임", file=sys.stderr)
@@ -565,16 +635,17 @@ def main():
         warns.append(f"{a.effort} 는 출력 상한의 약 95% 까지 추론에 쓸 수 있음 — --max-tokens 를 올리거나 깊이를 낮추세요")
     if model in OBSERVED:
         warns.append("실측 메모: " + OBSERVED[model])
-    cost_in = (est_lo * price_in, est_hi * price_in)
+    cost_in = (est_lo * price_in, est_hi * max_in)
     print(f"   예산: 입력 약 {est_lo:,}~{est_hi:,} 토큰 · 출력 상한 {max_tokens:,}(모델 최대 {max_out:,}) · "
           f"추론 {('상한 ' + format(a.reasoning_tokens, ',')) if a.reasoning_tokens else (a.effort if thinking else '미지원/끔')} · "
           f"컨텍스트 {ctx:,}", file=sys.stderr)
-    print(f"   비용: 입력 ${cost_in[0]:.3f}~{cost_in[1]:.3f} + 출력 최대 ${max_tokens * price_out:.3f} "
-          f"→ 최대 약 ${cost_in[1] + max_tokens * price_out:.2f} (단가 ${price_in * 1e6:g}/${price_out * 1e6:g} per 1M)",
+    print(f"   비용: 입력 ${cost_in[0]:.3f}~{cost_in[1]:.3f} + 출력 최대 ${max_tokens * max_price_out:.3f} "
+          f"→ 최대 약 ${cost_in[1] + max_tokens * max_price_out:.2f} (단가 ${price_in * 1e6:g}/${price_out * 1e6:g} per 1M"
+          + (f", 최대 단가 ${max_in * 1e6:g}/${max_price_out * 1e6:g}" if (max_in, max_price_out) != (price_in, price_out) else "") + ")",
           file=sys.stderr)
     out_lo, out_hi = estimate_output(mode, a.effort, max_tokens, thinking, a.reasoning_tokens)
     print(f"   예상: 출력 약 {out_lo:,}~{out_hi:,} 토큰 → 예상 비용 약 ${cost_in[0] + out_lo * price_out:.2f}"
-          f"~{cost_in[1] + out_hi * price_out:.2f} (대략적인 추산, 최대 비용은 위 줄)", file=sys.stderr)
+          f"~{cost_in[1] + out_hi * max_price_out:.2f} (대략적인 추산, 최대 비용은 위 줄)", file=sys.stderr)
     for w in warns:
         print(f"   ⚠️ {w}", file=sys.stderr)
     if a.dry_run:
@@ -604,7 +675,7 @@ def main():
     )
     run = Run(a.run or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}", label=label, model=model, effort=a.effort,
               thinking=thinking, files=files, tree=snapshot(a),
-              estimate=[round(cost_in[0] + out_lo * price_out, 4), round(cost_in[1] + out_hi * price_out, 4)])
+              estimate=[round(cost_in[0] + out_lo * price_out, 4), round(cost_in[1] + out_hi * max_price_out, 4)])
     run.write("sent.txt", diff)
     if not run.d["tree"]:
         print("   ⚠️ 보낸 시점의 코드를 기록하지 못함 — 검증은 sent.txt 기준으로 하세요", file=sys.stderr)
@@ -612,7 +683,7 @@ def main():
     text = run.text
     if error and not text.strip():
         run.fail(f"⛔ 응답을 받지 못함: {error.get('message')} — 이미 과금됐을 수 있으니 바로 재시도하지 말고 "
-                 "openrouter.ai/activity 에서 확인하세요.")
+                 "openrouter.ai/activity 에서 확인하세요.", code=2)
     r_tok = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
     incomplete = not text.strip() or bool(error) or finish in ("length", "error", "content_filter")
     if error:

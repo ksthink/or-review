@@ -30,16 +30,13 @@
 - [OpenRouter API 키](https://openrouter.ai/keys)와 크레딧
 - Python 3.9 이상, Git (추가 패키지 설치 없음)
 
-**1단계: 설치** — 리뷰할 프로젝트의 루트에서 실행합니다.
+**1단계: 설치** — 리뷰할 프로젝트 폴더에서 한 줄만 실행합니다.
 
 ```bash
-git clone https://github.com/ksthink/or-review /tmp/or-review
-mkdir -p .claude/skills scripts
-cp -r /tmp/or-review/.claude/skills/or-review .claude/skills/
-cp /tmp/or-review/scripts/or_review.py scripts/
-printf '\n.env\ncache/\n' >> .gitignore      # 키와 리뷰 결과가 커밋되지 않게
-{ echo; cat /tmp/or-review/.env.example; } >> .env
+curl -fsSL https://raw.githubusercontent.com/ksthink/or-review/main/install.sh | bash
 ```
+
+같은 명령을 다시 실행하면 최신 버전으로 업데이트됩니다. 기존 `.env` 값과 프로젝트 설정은 그대로 둡니다. 실행 전에 [install.sh](install.sh)의 내용을 볼 수 있습니다.
 
 **2단계: 키 입력** — `.env`를 편집기로 열어 `OPENROUTER_API_KEY=` 뒤에 키를 넣습니다.
 
@@ -76,16 +73,18 @@ printf '\n.env\ncache/\n' >> .gitignore      # 키와 리뷰 결과가 커밋되
 ## 작동 방식
 
 ```mermaid
-flowchart LR
-    A[범위 · 모델 · 깊이<br/>질문] --> B[비용 추산]
-    B --> C{확인}
-    C -- 진행 --> D[OpenRouter 전송]
-    C -- 조건 변경 --> B
-    subgraph 백그라운드 서브에이전트
-        D --> E[실시간 수신]
-        E --> F[코드와 대조]
+flowchart TB
+    subgraph S1["1. 메인 대화"]
+        direction LR
+        A["질문<br/>범위·모델·깊이"] --> B["비용 추산"] --> C{"확인"}
+        C -- 조건 변경 --> B
     end
-    F --> G[맞음 · 틀림 · 미확인<br/>보고]
+    subgraph S2["2. 백그라운드 서브에이전트"]
+        direction LR
+        D["OpenRouter<br/>전송"] --> E["실시간 수신"] --> F["코드와 대조"]
+    end
+    S1 -- 진행 --> S2
+    S2 --> G["3. 보고<br/>맞음·틀림<br/>미확인"]
 ```
 
 지적을 자동으로 고치지는 않습니다. 보고를 본 뒤 무엇을 고칠지 직접 정합니다.
@@ -122,7 +121,7 @@ flowchart LR
 | `sent.txt` | 보낸 코드 |
 | `status.json` | 진행 상황 |
 
-종료 코드는 `0` 정상, `1` 요청 안 함 또는 오류, `2` 응답이 비었거나 잘리거나 끊김입니다.
+종료 코드는 `0` 정상, `1` 요청 안 함 또는 오류, `2` 보냈지만 응답이 없거나 비었거나 잘림(과금됐을 수 있음)입니다.
 
 </details>
 
@@ -130,27 +129,29 @@ flowchart LR
 
 ## 프로젝트에 맞추기
 
-`.claude/skills/or-review/`에 파일을 두면 됩니다. 둘 다 선택입니다.
+`.claude/skills/or-review/`에 파일을 두면 됩니다. 모두 선택입니다.
 
 | 파일 | 용도 |
 |---|---|
 | `project.md` | 프로젝트 설명과 지켜야 할 규칙. 규칙 위반도 지적합니다. **리뷰 모델에 그대로 전송됩니다.** |
 | `exclude.txt` | 추가로 보내지 않을 파일 (git glob, 한 줄에 하나) |
+| `allow-env.txt` | 비밀이 아니라서 코드에 있어도 되는 `.env` 변수 이름 (한 줄에 하나) |
 
 예시를 복사해 고쳐 쓰세요.
 
 ```bash
-cp /tmp/or-review/examples/{project.md,exclude.txt} .claude/skills/or-review/
+cd .claude/skills/or-review
+curl -fsSLO https://raw.githubusercontent.com/ksthink/or-review/main/examples/project.md
+curl -fsSLO https://raw.githubusercontent.com/ksthink/or-review/main/examples/exclude.txt
 ```
 
 <details>
 <summary><b>스킬을 저장소에 올리고 싶지 않다면</b></summary>
 
-`.git/info/exclude`에 두 줄을 추가합니다.
+아래 명령으로 설치하면 `.gitignore` 대신 `.git/info/exclude`에 등록해 저장소에 드러나지 않습니다.
 
-```
-scripts/or_review.py
-.claude/skills/or-review/
+```bash
+curl -fsSL https://raw.githubusercontent.com/ksthink/or-review/main/install.sh | bash -s -- --hidden
 ```
 
 </details>
@@ -159,8 +160,8 @@ scripts/or_review.py
 
 ## 안전장치
 
-- **비밀 값 검사** — `.env*`의 값(8자 이상)이나 API 키 형태의 문자열이 섞이면 전송하지 않습니다. 형태로 찾는 방식이라 **모든 비밀을 잡지는 못합니다.**
-- **자동 제외** — `.env`, `*.pem`, `*.key` 같은 비밀 파일과 이미지, 데이터, 잠금 파일은 보내지 않습니다.
+- **비밀 값 검사** — 저장소 안 모든 `.env*`의 값(8자 이상)이나 API 키 형태의 문자열이 섞이면 전송하지 않습니다. 형태로 찾는 방식이라 **모든 비밀을 잡지는 못합니다.**
+- **자동 제외** — `.env`, `*.pem`, `*.key` 같은 비밀 파일과 이미지, 데이터, 잠금 파일은 보내지 않습니다. `--full`은 심볼릭 링크를 따라가지 않습니다.
 - **데이터 수집 거부** — `--no-data-collection`을 붙이면 입력을 수집하지 않는 제공자로만 보냅니다. 맞는 제공자가 없으면 요청이 실패합니다.
 - **취소와 과금** — Google 등 일부 제공자는 도중에 취소해도 전액 과금됩니다.
 
