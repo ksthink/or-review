@@ -60,13 +60,13 @@ Run it again to update. Existing `.env` values and project settings are left alo
 
 ### A real run
 
-This repository's own `scripts/or_review.py`, reviewed on 2026-12-30 with DeepSeek V4.1 Flash at `high`:
+This repository's own `scripts/or_review.py`, reviewed on 2026-12-30 with GPT-6.2 Astra at `high`:
 
 | Estimated cost | Actual cost | Response time | Findings | After verification |
 |---|---|---|---|---|
-| $0.03–0.08 | $0.0097 | 122 s | 8 | 7 correct, 1 wrong |
+| $1.05–2.50 | $0.5159 | 172 s | 25 | 24 correct, 0 wrong, 1 unconfirmed |
 
-The three findings the model rated "medium" were all lowered to "low" during verification. This is a single run; results vary by model and code.
+Verification downgraded the six findings the review model rated "high": three to "medium", three to "low". After re-rating, the 24 correct findings were 4 "medium" and 20 "low", and all four "medium" ones have been fixed. This is a single run; results vary by model and code.
 
 ---
 
