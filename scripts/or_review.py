@@ -22,8 +22,12 @@ git diff 를 OpenRouter 모델에 보내 한국어 리뷰를 받는다. 표준 �
 
 안전장치: .env* 의 값(8자 이상)이나 API 키 형태의 문자열이 보낼 내용에 있으면 요청하지 않고 멈춘다.
 비밀 파일(.env·*.pem·*.key 등)과 데이터·이미지·잠금 파일은 보내지 않는다.
-종료 코드: 0 정상 / 1 요청 안 함·오류 / 2 응답이 비었거나 중간에 잘림.
-마지막 리뷰는 cache/or_review_last.md 에 저장(cache/ 는 gitignore). --full 은 cache/or_review_full_<경로>.md 에도.
+종료 코드: 0 정상 / 1 요청 안 함·오류 / 2 응답이 비었거나 중간에 잘리거나 끊김.
+응답은 스트리밍으로 받는다. 실행마다 cache/or_review/<이름>/ 에 남긴다(cache/ 는 gitignore):
+  status.json 진행 상황 · review.partial.md 받는 중인 답(tail -f 가능) · review.md 최종 · sent.txt 보낸 코드
+  python3 scripts/or_review.py --status        # 지금 어디까지 됐는지
+  python3 scripts/or_review.py --changed       # 보낸 뒤 대상 코드가 바뀌었는지
+마지막 리뷰는 cache/or_review_last.md 에도 저장. --full 은 cache/or_review_full_<경로>.md 에도.
 """
 import argparse
 import http.client
@@ -32,7 +36,7 @@ import os
 import re
 import subprocess
 import sys
-import threading
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -63,12 +67,16 @@ SKILL_DIR = os.path.join(ROOT, ".claude", "skills", "or-review")
 PROJECT_FILE = os.path.join(SKILL_DIR, "project.md")    # 선택: 프로젝트 설명·규칙(리뷰 모델에 함께 보냄)
 EXCLUDE_FILE = os.path.join(SKILL_DIR, "exclude.txt")   # 선택: 추가로 보내지 않을 파일
 OUT = os.path.join(ROOT, "cache", "or_review_last.md")
+RUNS = os.path.join(ROOT, "cache", "or_review")         # 실행마다 폴더 하나(진행 상황·원문·보낸 내용)
+IDLE_TIMEOUT = 180                       # 이 시간 동안 아무것도 안 오면 끊긴 것으로 본다(초)
+TOTAL_TIMEOUT = 1800                     # 전체 제한(초)
 
 EXCLUDE = [
     "*.geojson", "*.pmtiles", "*.gpx", "*.hgt", "*.bin", "*.pbf",
     "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico", "*.ttf", "*.otf",
     "*.xcarchive", "*.ipa", "*.pbxproj",
     "*.lock", "package-lock.json", "pnpm-lock.yaml",
+    "cache/or_review*", "cache/or_review/**",              # 이 도구의 결과물
     ".env", ".env.*", "*.pem", "*.key", "*.p8", "*.p12",   # 비밀 파일은 gitignore 여부와 무관하게 제외
 ]
 
@@ -223,6 +231,215 @@ def collect(a):
     return diff, "작업 트리(HEAD 대비)"
 
 
+def snapshot(a):
+    """보낸 시점의 코드를 git tree 로 남긴다 — 리뷰 중에 코드가 바뀌어도 그 시점 기준으로 검증하려고.
+    임시 인덱스를 쓰므로 사용자의 스테이징·작업 트리는 건드리지 않는다. 실패하면 빈 문자열."""
+    if a and a.commit:
+        rev = a.commit
+    elif a and a.range and ".." in a.range:
+        rev = re.split(r"\.{2,3}", a.range)[1] or "HEAD"
+    else:
+        rev = None
+    if rev:
+        r = subprocess.run([*GIT, "rev-parse", f"{rev}^{{tree}}"], cwd=ROOT, capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    index = os.path.join(ROOT, git("rev-parse", "--git-path", "index").strip())
+    with tempfile.TemporaryDirectory() as d:
+        tmp = os.path.join(d, "index")
+        if os.path.exists(index):
+            with open(index, "rb") as f, open(tmp, "wb") as g:
+                g.write(f.read())
+        env = {**os.environ, "GIT_INDEX_FILE": tmp}
+        if not (a and a.staged):
+            spec = pathspec(argparse.Namespace(paths=None))
+            # 바뀐·지워진·새 파일만 임시 인덱스에 반영(git add 는 ignore 된 경로가 제외 패턴에 있으면 실패한다)
+            ls = subprocess.run([*GIT, "ls-files", "-z", "-m", "-d", "-o", "--exclude-standard", *spec],
+                                cwd=ROOT, env=env, capture_output=True)
+            names = sorted({n for n in ls.stdout.split(b"\0") if n and not n.endswith(b"/")})
+            up = subprocess.run([*GIT, "update-index", "--add", "--remove", "-z", "--stdin"],
+                                cwd=ROOT, env=env, input=b"".join(n + b"\0" for n in names), capture_output=True)
+            if ls.returncode or up.returncode:
+                return ""
+        r = subprocess.run([*GIT, "write-tree"], cwd=ROOT, env=env, capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+
+SEVERITY = re.compile(r"\[\s*\**\s*(?:심각도\s*[::]\s*)?\**\s*(높음|중간|낮음)")
+FINAL = ("완료", "불완전", "실패")
+
+
+class Run:
+    """실행 하나의 진행 상황을 cache/or_review/<이름>/ 에 남긴다."""
+
+    def __init__(self, name, **info):
+        self.dir = os.path.join(RUNS, name)
+        try:
+            os.makedirs(self.dir)
+        except FileExistsError:
+            sys.exit(f"⛔ 실행 이름 '{name}' 이 이미 있습니다 — 다른 --run 이름을 쓰세요. 요청하지 않았습니다.")
+        self.t0 = self.saved = time.time()
+        self.d = {"run": name, "pid": os.getpid(), "started": self.t0, "stage": "연결 중", **info}
+        self.text = ""
+        self.think = 0
+        self.partial = open(os.path.join(self.dir, "review.partial.md"), "w", encoding="utf-8")
+        self.stage("연결 중")
+
+    def write(self, name, text):
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def save(self):
+        found = SEVERITY.findall(self.text)
+        self.saved = time.time()
+        self.d.update(updated=self.saved, elapsed=round(self.saved - self.t0), findings=len(found),
+                      high=found.count("높음"), answer_chars=len(self.text), reasoning_chars=self.think)
+        self.write("status.json.tmp", json.dumps(self.d, ensure_ascii=False, indent=1))
+        os.replace(os.path.join(self.dir, "status.json.tmp"), os.path.join(self.dir, "status.json"))
+
+    def stage(self, name, **extra):
+        self.d.update(stage=name, **extra)
+        self.save()
+        print("⏳ " + describe(self.d), file=sys.stderr, flush=True)
+
+    def add(self, text):
+        if not self.text.strip() and text.strip():
+            self.stage("답변 작성 중")
+        self.text += text
+        self.partial.write(text)
+        self.partial.flush()
+
+    def tick(self):
+        if time.time() - self.saved >= 3:
+            self.save()
+
+    def fail(self, msg):
+        self.stage("실패", message=msg, exit=1)
+        sys.exit(msg)
+
+
+def describe(d):
+    s = f"[{d['run']}] {d['stage']} · {d.get('elapsed', 0) // 60}분 {d.get('elapsed', 0) % 60}초"
+    if d.get("findings"):
+        s += f" · 지적 {d['findings']}개(높음 {d['high']})"
+    elif d.get("answer_chars"):
+        s += f" · 답변 {d['answer_chars']:,}자"
+    elif d["stage"] == "추론 중" and d.get("reasoning_chars"):
+        s += f" · 추론 {d['reasoning_chars']:,}자"
+    if d.get("cost") is not None:
+        s += f" · ${d['cost']:.4f}"
+    return s
+
+
+def load_run(name=None):
+    """실행 기록을 읽는다. 이름이 없으면 가장 최근 것."""
+    if not name:
+        names = [n for n in (os.listdir(RUNS) if os.path.isdir(RUNS) else [])
+                 if os.path.isfile(os.path.join(RUNS, n, "status.json"))]
+        if not names:
+            return None
+        name = max(names, key=lambda n: os.path.getmtime(os.path.join(RUNS, n, "status.json")))
+    try:
+        with open(os.path.join(RUNS, name, "status.json"), encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return None
+    if d["stage"] not in FINAL:
+        try:
+            os.kill(d["pid"], 0)
+        except ProcessLookupError:
+            d.update(stage="실패", exit=1, message="프로세스가 중간에 종료됨 — 이미 과금됐을 수 있습니다. "
+                     "받은 데까지는 review.partial.md 에 있습니다.")
+        except PermissionError:
+            pass
+        else:
+            d["elapsed"] = round(time.time() - d["started"])
+    return d
+
+
+def show_status(d):
+    print(describe(d))
+    quiet = time.time() - d.get("updated", time.time())
+    if d["stage"] not in FINAL and quiet > 30:
+        print(f"⚠️ 마지막 수신 {quiet:.0f}초 전 — {IDLE_TIMEOUT}초를 넘기면 자동으로 끊습니다")
+    if d.get("message"):
+        print(d["message"])
+    print(f"폴더: {os.path.relpath(os.path.join(RUNS, d['run']), ROOT)}/")
+
+
+def wait_run(name, seconds):
+    """단계가 바뀌거나 끝나거나 seconds 가 지나면 돌아온다. 끝났으면 0, 진행 중이면 3."""
+    t0 = time.time()
+    first = None
+    while True:
+        d = load_run(name)
+        if d is None and time.time() - t0 > min(seconds, 60):
+            sys.exit("⛔ 실행 기록이 없습니다 — 보내기 전에 멈췄을 수 있습니다. 실행 명령의 오류 출력을 확인하세요.")
+        if d:
+            first = first or d["stage"]
+            if d["stage"] in FINAL or d["stage"] != first or time.time() - t0 >= seconds:
+                show_status(d)
+                sys.exit(0 if d["stage"] in FINAL else 3)
+        time.sleep(1)
+
+
+def show_changed(d):
+    """보낸 뒤 리뷰 대상 파일이 바뀌었는지 — 보낸 시점 tree 와 지금을 비교한다."""
+    if not d.get("tree"):
+        sys.exit("⛔ 보낸 시점의 코드 기록이 없습니다.")
+    now = snapshot(None)
+    if not now:
+        sys.exit("⛔ 현재 코드를 기록하지 못해 비교할 수 없습니다.")
+    out = git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-color", "--stat=200", d["tree"], now, "--", *d["files"])
+    print(out.rstrip() or "바뀐 파일 없음 — 보낸 코드와 지금 코드가 같습니다.")
+    if out.strip():
+        print(f"자세히: git diff {d['tree'][:12]} {now[:12]} -- <파일>")
+
+
+def receive(req, run):
+    """스트림을 받으며 진행 상황을 남긴다. (끝난 이유, 오류, 사용량, 모델) — 중간에 끊겨도 받은 답은 run.text 에 남는다."""
+    finish = error = None
+    usage, model = {}, None
+    try:
+        with urllib.request.urlopen(req, timeout=IDLE_TIMEOUT) as r:
+            run.stage("추론 중" if run.d["thinking"] else "응답 대기 중")
+            for raw in r:
+                if time.time() - run.t0 > TOTAL_TIMEOUT:
+                    raise TimeoutError(f"전체 제한 {TOTAL_TIMEOUT // 60}분 초과")
+                run.tick()
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):     # 빈 줄·": OPENROUTER PROCESSING" 같은 연결 유지용 주석
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                c = json.loads(data)
+                model = c.get("model") or model
+                usage = c.get("usage") or usage
+                error = c.get("error") or error
+                for ch in c.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    run.think += len(delta.get("reasoning") or delta.get("reasoning_content") or "")
+                    if delta.get("content"):
+                        run.add(delta["content"])
+                    finish = ch.get("finish_reason") or finish
+                    error = ch.get("error") or error
+    except urllib.error.HTTPError as e:
+        hint = {401: "키가 틀렸거나 폐기됨", 402: "크레딧 부족", 403: "권한/가드레일 차단",
+                429: "요청 한도 초과 — 잠시 후 재시도", 502: "모델 제공자 오류", 503: "가용 제공자 없음"}
+        run.fail(f"⛔ HTTP {e.code} {hint.get(e.code, '')}\n{e.read().decode(errors='replace')[:800]}")
+    except (OSError, http.client.HTTPException, ValueError) as e:   # 연결 실패·시간 초과·끊긴 응답
+        finish, error = "error", {"message": f"연결이 끊김({type(e).__name__}: {e})"}
+    except KeyboardInterrupt:
+        finish, error = "error", {"message": "사용자가 중단함"}
+    finally:
+        run.partial.close()
+    if isinstance(error, str):
+        error = {"message": error}
+    if finish is None and not error:
+        error = {"message": "끝 표시 없이 응답이 끊김"}
+    return finish, error, usage, model
+
+
 def estimate_output(mode, effort, max_tokens, thinking, reasoning_cap=None):
     """실제로 쓸 법한 출력 토큰 범위(적게, 많이). 상한이 아니라 대략적인 추산이다."""
     think = (reasoning_cap or EFFORT_SHARE[effort] * max_tokens) if thinking else 0
@@ -244,9 +461,22 @@ def main():
     ap.add_argument("--no-data-collection", action="store_true",
                     help="입력을 저장·학습에 쓰지 않는 제공자로만 보냄(가능한 제공자가 없으면 실패)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--run", metavar="이름", help="실행 이름(영문·숫자·-·_). 진행 확인에 쓴다. 기본은 시각")
+    ap.add_argument("--status", action="store_true", help="진행 상황 보기(요청 안 함). --run 이 없으면 최근 실행")
+    ap.add_argument("--wait", type=int, metavar="초", help="단계가 바뀌거나 끝날 때까지 최대 N초 기다림. 종료 코드 0 끝남 / 3 진행 중")
+    ap.add_argument("--changed", action="store_true", help="보낸 뒤 대상 파일이 바뀌었는지 보기")
     ap.add_argument("--max-chars", type=int, help=f"보낼 글자 수 한도(기본 diff {MAX_CHARS:,} / --full {MAX_CHARS_FULL:,})")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args()
+    if a.run and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,60}", a.run):
+        sys.exit("⛔ --run 이름은 영문·숫자·-·_ 만 쓸 수 있습니다.")
+    if a.wait is not None:
+        wait_run(a.run, a.wait)
+    if a.status or a.changed:
+        d = load_run(a.run)
+        if not d:
+            sys.exit("실행 기록이 없습니다.")
+        return show_changed(d) if a.changed else show_status(d)
 
     env = load_env()
     model = a.model or os.environ.get("OPENROUTER_MODEL") or env.get("OPENROUTER_MODEL") or DEFAULT_MODEL
@@ -308,14 +538,14 @@ def main():
     reasoning = None
     if "reasoning" in params or "reasoning_effort" in params:
         if a.reasoning_tokens:
-            reasoning = {"max_tokens": a.reasoning_tokens, "exclude": True}
+            reasoning = {"max_tokens": a.reasoning_tokens}
         else:
             # 지원하지 않는 깊이는 보내기 전에 멈춘다. "none" 도 명시해야 꺼진다(생략하면 모델 기본값으로 추론한다)
             spec = info.get("reasoning") or {}
             ok = spec.get("supported_efforts")
             if (ok and a.effort not in ok) or (a.effort == "none" and spec.get("mandatory")):
                 sys.exit(f"⛔ {model} 은 --effort {a.effort} 를 지원하지 않습니다. 가능: {', '.join(ok or EFFORTS[1:])}")
-            reasoning = {"effort": a.effort} if a.effort == "none" else {"effort": a.effort, "exclude": True}
+            reasoning = {"effort": a.effort}
     thinking = bool(reasoning) and reasoning.get("effort") != "none"
     # 추론 토큰 상한을 그대로 지키는 모델은 일부뿐 — 나머지는 OpenRouter 가 effort 로 바꿔 적용한다
     caps_reasoning = bool((info.get("reasoning") or {}).get("supports_max_tokens"))
@@ -362,6 +592,7 @@ def main():
                 if a.full else f"다음 변경({label})을 리뷰해 줘.\n\n```diff\n{diff}\n```")},
         ],
         "max_tokens": max_tokens,
+        "stream": True,
     }
     if reasoning:
         body["reasoning"] = reasoning
@@ -371,67 +602,48 @@ def main():
         ENDPOINT, data=json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
-    t0 = time.time()
-    done = threading.Event()
-
-    def ticker():  # 응답을 한꺼번에 받으므로, 기다리는 동안 경과 시간만 같은 줄에 갱신
-        while not done.wait(5):
-            print(f"\r⏳ 응답 대기 중… {time.time() - t0:.0f}초 (Ctrl+C 로 중단)", end="", file=sys.stderr, flush=True)
-    if sys.stderr.isatty():
-        threading.Thread(target=ticker, daemon=True).start()
-    else:
-        print("⏳ 요청 보냄 — 응답을 한꺼번에 받습니다(수 분 걸릴 수 있음)", file=sys.stderr, flush=True)
-    try:
-        with urllib.request.urlopen(req, timeout=900) as r:
-            res = json.load(r)
-    except urllib.error.HTTPError as e:
-        hint = {401: "키가 틀렸거나 폐기됨", 402: "크레딧 부족", 403: "권한/가드레일 차단",
-                429: "요청 한도 초과 — 잠시 후 재시도", 502: "모델 제공자 오류", 503: "가용 제공자 없음"}
-        sys.exit(f"⛔ HTTP {e.code} {hint.get(e.code, '')}\n{e.read().decode(errors='replace')[:800]}")
-    except (OSError, http.client.HTTPException, ValueError) as e:   # 연결 실패·시간 초과·끊긴 응답
-        sys.exit(f"⛔ 응답을 받지 못함({type(e).__name__}: {e}) — 이미 과금됐을 수 있으니 바로 재시도하지 말고 "
+    run = Run(a.run or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}", label=label, model=model, effort=a.effort,
+              thinking=thinking, files=files, tree=snapshot(a),
+              estimate=[round(cost_in[0] + out_lo * price_out, 4), round(cost_in[1] + out_hi * price_out, 4)])
+    run.write("sent.txt", diff)
+    if not run.d["tree"]:
+        print("   ⚠️ 보낸 시점의 코드를 기록하지 못함 — 검증은 sent.txt 기준으로 하세요", file=sys.stderr)
+    finish, error, u, used_model = receive(req, run)
+    text = run.text
+    if error and not text.strip():
+        run.fail(f"⛔ 응답을 받지 못함: {error.get('message')} — 이미 과금됐을 수 있으니 바로 재시도하지 말고 "
                  "openrouter.ai/activity 에서 확인하세요.")
-    except KeyboardInterrupt:
-        sys.exit("\n⛔ 중단함(이미 처리된 만큼은 과금될 수 있음).")
-    finally:
-        done.set()
-        if sys.stderr.isatty():
-            print("\r" + " " * 50 + "\r", end="", file=sys.stderr)
-
-    if "error" in res and not res.get("choices"):
-        sys.exit(f"⛔ 오류: {json.dumps(res['error'], ensure_ascii=False)[:800]}")
-    ch = res["choices"][0]
-    text = (ch.get("message") or {}).get("content") or ""
-    if ch.get("error"):
-        text += f"\n\n⚠️ 응답 중 오류: {ch['error'].get('message')}"
-    u = res.get("usage") or {}
     r_tok = (u.get("completion_tokens_details") or {}).get("reasoning_tokens")
-    incomplete = not text.strip() or bool(ch.get("error")) or ch.get("finish_reason") in ("length", "error", "content_filter")
-    if not text.strip() and ch.get("finish_reason") != "length":
-        text = f"⚠️ 빈 응답(finish_reason={ch.get('finish_reason')}) — 출력 상한 때문이 아닙니다. 모델을 바꾸거나 제공자 상태를 확인하세요."
+    incomplete = not text.strip() or bool(error) or finish in ("length", "error", "content_filter")
+    if error:
+        text += f"\n\n⚠️ 응답 중 오류: {error.get('message')} — 여기까지만 받았고 뒤쪽 지적이 빠졌을 수 있습니다."
+    elif not text.strip() and finish != "length":
+        text = f"⚠️ 빈 응답(finish_reason={finish}) — 출력 상한 때문이 아닙니다. 모델을 바꾸거나 제공자 상태를 확인하세요."
     elif not text.strip():
-        text = (f"⚠️ 빈 응답(finish_reason={ch.get('finish_reason')}, 추론 {r_tok} / 출력 {u.get('completion_tokens')} 토큰) — "
+        text = (f"⚠️ 빈 응답(finish_reason={finish}, 추론 {r_tok} / 출력 {u.get('completion_tokens')} 토큰) — "
                 f"추론이 출력 상한 {max_tokens:,} 를 다 썼습니다. 재시도: --max-tokens {min(max_tokens * 3, max_out or max_tokens * 3)} "
                 + (f"또는 --reasoning-tokens {max(max_tokens - ANSWER_RESERVE[mode], 4000)}." if caps_reasoning
                    else "또는 더 낮은 --effort."))
-    elif ch.get("finish_reason") == "length":
+    elif finish == "length":
         text += (f"\n\n⚠️ 출력 상한 {max_tokens:,} 에 걸려 답이 중간에 잘렸습니다 — 뒤쪽 지적이 빠졌습니다. "
                  "--max-tokens 를 올리거나 범위를 나누세요.")
-    elif incomplete and not ch.get("error"):
-        text += f"\n\n⚠️ 답이 끝까지 오지 않았습니다(finish_reason={ch.get('finish_reason')})."
-    stat = (f"모델 {res.get('model', model)} · 입력 {u.get('prompt_tokens', '?'):,} / 출력 {u.get('completion_tokens') or 0:,} 토큰"
-            if isinstance(u.get('prompt_tokens'), int) else f"모델 {res.get('model', model)}")
+    elif incomplete:
+        text += f"\n\n⚠️ 답이 끝까지 오지 않았습니다(finish_reason={finish})."
+    stat = (f"모델 {used_model or model} · 입력 {u.get('prompt_tokens', '?'):,} / 출력 {u.get('completion_tokens') or 0:,} 토큰"
+            if isinstance(u.get('prompt_tokens'), int) else f"모델 {used_model or model}")
     if isinstance(r_tok, int):
         stat += f" (추론 {r_tok:,})"
     if u.get("cost") is not None:
         stat += f" · ${u['cost']:.4f}"
-    stat += f" · {time.time() - t0:.0f}초"
+    else:
+        stat += " · 비용 미확인(openrouter.ai/activity 에서 확인)"
+    stat += f" · {time.time() - run.t0:.0f}초"
 
     print(text)
     print(f"\n— {stat}", file=sys.stderr)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     doc = f"# OpenRouter 리뷰 — {label}\n\n{stat}\n\n파일 {len(files)}개: {', '.join(files)}\n\n---\n\n{text}\n"
-    outs = [OUT]
+    outs = [os.path.join(run.dir, "review.md"), OUT]
     if a.full:
         slug = "_".join("root" if p.strip("./") == "" else p.strip("/").replace("/", "-") for p in (a.paths or ["."]))[:120]
         outs.append(os.path.join(ROOT, "cache", f"or_review_full_{slug}.md"))
@@ -439,6 +651,7 @@ def main():
         with open(o, "w", encoding="utf-8") as f:
             f.write(doc)
     print(f"— 저장: {', '.join(os.path.relpath(o, ROOT) for o in outs)}", file=sys.stderr)
+    run.stage("불완전" if incomplete else "완료", cost=u.get("cost"), usage=u, exit=2 if incomplete else 0)
     if incomplete:
         sys.exit(2)
 

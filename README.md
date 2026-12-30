@@ -44,12 +44,15 @@ python3 scripts/or_review.py --model <id> --effort medium --max-tokens 96000
 ```
 
 - 스킬로 실행하면 범위·모델·깊이를 물은 뒤 **예상 비용을 먼저 알려 주고**, 확인을 받아야 보낸다.
+- 보낸 뒤에는 **백그라운드 서브에이전트**가 응답 대기와 검증을 맡는다. 그동안 메인 대화에서 다른 작업을 해도 된다.
+- 진행 상황: `python3 scripts/or_review.py --status`(단계·경과·지적 수), `tail -f cache/or_review/<이름>/review.partial.md`(받는 중인 답).
+- 리뷰 중에 코드를 고쳐도 보낸 시점의 코드를 기준으로 검증한다. `--changed` 로 그사이 바뀐 파일을 본다.
 - 기본 모델 `google/gemini-4-neon` — `.env` 의 `OPENROUTER_MODEL` 또는 `--model` 로 변경.
 - 안전장치: `.env*` 값(8자 이상)이나 API 키 형태의 문자열이 보낼 내용에 섞이면 요청하지 않는다. 비밀 파일(`.env`·`*.pem` 등)·데이터·이미지·잠금 파일은 제외.
   형태로 찾는 것이라 모든 비밀을 잡지는 못한다.
 - 코드는 OpenRouter 를 거쳐 모델 제공자에게 전송된다. `--no-data-collection` 을 붙이면 입력을 수집하지 않는 제공자로만 보낸다.
-- 종료 코드: `0` 정상 / `1` 요청 안 함·오류 / `2` 응답이 비었거나 중간에 잘림.
-- 결과는 `cache/or_review_last.md`(`--full` 은 `cache/or_review_full_<경로>.md` 도).
+- 종료 코드: `0` 정상 / `1` 요청 안 함·오류 / `2` 응답이 비었거나 중간에 잘리거나 끊김.
+- 결과는 `cache/or_review/<이름>/`(원문 `review.md` · 검증 보고 `report.md`). 최근 원문은 `cache/or_review_last.md` 에도.
 
 ## 프로젝트에 맞추기
 
