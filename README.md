@@ -1,3 +1,5 @@
+![or-review — Cross-review your code with multiple AI models](assets/or-review-banner.svg)
+
 한국어 | [English](README.en.md) | [中文](README.zh.md)
 
 # or-review
