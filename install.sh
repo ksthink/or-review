@@ -21,6 +21,15 @@ main() {
     echo "⛔ git 저장소가 아닙니다. 리뷰할 프로젝트 폴더에서 실행하세요(새 프로젝트면 먼저 git init)." >&2; exit 1; }
   cd "$root"
 
+  # 저장소에 든 심볼릭 링크를 따라 바깥 파일을 덮어쓰지 않게 한다
+  for p in .claude .claude/skills .claude/skills/or-review .claude/skills/or-review/SKILL.md \
+           scripts scripts/or_review.py cache cache/or_review_backup; do
+    [ ! -L "$p" ] || { echo "⛔ $p 가 심볼릭 링크라 설치를 멈췄습니다 — 아무것도 바꾸지 않았습니다." >&2; exit 1; }
+  done
+  if [ -L .env ] && git ls-files --error-unmatch .env >/dev/null 2>&1; then
+    echo "⛔ 저장소에 커밋된 .env 가 심볼릭 링크라 설치를 멈췄습니다 — 아무것도 바꾸지 않았습니다." >&2; exit 1
+  fi
+
   # 전부 받은 뒤에만 설치한다 — 중간에 끊겨도 반쯤 설치되지 않게
   tmp=$(mktemp -d)
   trap "rm -rf '$tmp'" EXIT

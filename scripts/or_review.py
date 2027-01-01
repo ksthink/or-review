@@ -30,14 +30,18 @@ git diff 를 OpenRouter 모델에 보내 한국어 리뷰를 받는다. 표준 �
   python3 scripts/or_review.py --changed       # 보낸 뒤 대상 코드가 바뀌었는지
 마지막 리뷰는 cache/or_review_last.md 에도 저장. --full 은 cache/or_review_full_<경로>.md 에도.
 """
+import os
+import sys
+
+# 리뷰할 브랜치가 scripts/ 에 넣은 argparse.py 같은 파일이 표준 모듈 대신 실행되지 않게, 다른 import 보다 먼저 뺀다
+sys.path[:] = [p for p in sys.path if os.path.realpath(p) != os.path.dirname(os.path.realpath(__file__))]
+
 import argparse
 import http.client
 import json
-import os
 import re
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
@@ -82,16 +86,19 @@ EXCLUDE = [
     "*.lock", "package-lock.json", "pnpm-lock.yaml",
     "cache/or_review*", "cache/or_review/**",              # 이 도구의 결과물
     ".env", ".env.*", "*.pem", "*.key", "*.p8", "*.p12",   # 비밀 파일은 gitignore 여부와 무관하게 제외
+    ".envrc", ".npmrc", ".netrc", "credentials.json",
 ]
 
 # 값이 .env 에 없어도 형태만으로 비밀로 보이는 것
 SECRET_PATTERNS = {
-    "개인 키": r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*\n[^\n]*[A-Za-z0-9+/=]{40}",
+    "개인 키": r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\\+n|\s*\n[^\n]*)[A-Za-z0-9+/=]{40}",   # JSON 안의 \n 표기 포함
     "sk- 계열 API 키": r"\bsk-(?:or-|ant-|proj-)?[A-Za-z0-9_-]{32,}",
     "GitHub 토큰": r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})",
     "AWS 액세스 키": r"\bAKIA[0-9A-Z]{16}\b",
     "Google API 키": r"\bAIza[0-9A-Za-z_-]{35}",
     "Slack 토큰": r"\bxox[abprs]-[0-9A-Za-z-]{20,}",
+    "Stripe 비밀 키": r"\b[sr]k_live_[A-Za-z0-9]{20,}",
+    "npm 토큰": r"\bnpm_[A-Za-z0-9]{36}\b",
     "Supabase 비밀 키": r"\bsb_secret_[A-Za-z0-9_-]{20,}",
 }
 NOT_SECRET = {"OPENROUTER_MODEL"}        # .env 에 있어도 비밀이 아닌 설정

@@ -100,6 +100,8 @@ description: OpenRouter 모델(기본 google/gemini-4-neon)로 이 프로젝트�
 - **서버 맥락을 함께 넣는다** — 화면 코드만 보내면 서버가 이미 처리하는 걸 "높음"으로 오판하기 쉽다(실제 전례 있음).
   UI 를 리뷰할 땐 그 UI 가 부르는 서버 파일을 같이 준다. 예: `--full src/ui server/api.py`.
 - 경로는 어디서 실행하든 **저장소 루트 기준**이다.
+- **믿을 수 없는 PR(외부 기여자 등)은 체크아웃하지 않는다** — 그 브랜치가 `scripts/or_review.py` 를 바꿨다면 `--dry-run` 만 해도 그 코드가 실행된다.
+  믿을 수 있는 브랜치에서 `git fetch origin pull/<번호>/head:pr-<번호>` 로 받기만 하고 `--range main...pr-<번호>` 로 리뷰한다.
 
 ## 2. 비용·예산 기준
 
